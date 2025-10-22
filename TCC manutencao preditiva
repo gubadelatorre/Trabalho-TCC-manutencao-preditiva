@@ -1,0 +1,123 @@
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <DHT11.h>
+
+// -------- WIFI --------
+const char* ssid     = "IphoneGustavo";
+const char* password = "gugu1013";
+
+// -------- THINGSPEAK --------
+const char* THINGSPEAK_WRITE_API_KEY = "SGY53I2UDQI0LHGS";
+
+// -------- SENSORES / PINOS --------
+#define PIN_DHT   4           // DHT11 (DATA)
+#define PIN_VIB   27          // SW-420 (DO)
+#define PIN_PIR   26          // HC-SR505 (DO)
+
+DHT11 dht11(PIN_DHT);
+
+// -------- INTERVALOS --------
+const unsigned long READ_EVERY_MS = 2000;   // lê T/H a cada 2 s
+const unsigned long POST_EVERY_MS = 15000;  // envia a cada 15 s (mínimo do plano grátis)
+
+// -------- JANELA DE VIBRAÇÃO --------
+// contamos impactos por janela de 5 s e enviamos o total no próximo POST
+const unsigned long VIB_WINDOW_MS = 5000;
+
+// -------- VARIÁVEIS --------
+unsigned long t_lastRead = 0;
+unsigned long t_lastPost = 0;
+unsigned long t_vibStart = 0;
+
+volatile int vibCountWindow = 0;   // contagem de vibrações na janela
+int curT = 0, curH = 0;            // últimas leituras válidas de T/H
+
+void setup() {
+  Serial.begin(115200);
+  delay(1500);
+
+  pinMode(PIN_VIB, INPUT);    // módulo tem comparador; leitura digital é estável
+  pinMode(PIN_PIR, INPUT);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Conectando ao Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  Serial.println();
+  Serial.print("Wi-Fi OK. IP: "); Serial.println(WiFi.localIP());
+
+  // estabiliza DHT
+  delay(2000);
+  int t, h; dht11.readTemperatureHumidity(t, h);
+
+  // inicia janela de vibração
+  t_vibStart = millis();
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // ---------- VIBRAÇÃO (contagem de bordas) ----------
+  // o SW-420 digital fica em HIGH quando vibra. Vamos detectar pulsos.
+  static int lastVib = LOW;
+  int v = digitalRead(PIN_VIB);
+  if (v == HIGH && lastVib == LOW) {
+    vibCountWindow++;                 // borda de subida = 1 impacto
+  }
+  lastVib = v;
+
+  // reinicia janela de 5 s continuamente (apenas para depuração/print)
+  if (now - t_vibStart >= VIB_WINDOW_MS) {
+    // só reinicia, o envio ocorre no bloco de POST
+    t_vibStart = now;
+  }
+
+  // ---------- PIR (movimento 0/1) ----------
+  int pirState = digitalRead(PIN_PIR);  // 1 = movimento, 0 = sem movimento
+
+  // ---------- DHT11 (a cada 2s) ----------
+  if (now - t_lastRead >= READ_EVERY_MS) {
+    t_lastRead = now;
+    int t = 0, h = 0;
+    int rc = dht11.readTemperatureHumidity(t, h);
+    if (rc == 0) {
+      curT = t; curH = h;
+      Serial.printf("T=%d C  U=%d %%  | vib(5s)=%d  pir=%d\n", curT, curH, vibCountWindow, pirState);
+    } else {
+      Serial.printf("ERRO DHT11: %d\n", rc);
+    }
+  }
+
+  // ---------- ENVIO THINGSPEAK (a cada 15 s) ----------
+  if (now - t_lastPost >= POST_EVERY_MS) {
+    t_lastPost = now;
+
+    // captura e zera a janela de vibração para este envio
+    int vibToSend = vibCountWindow;
+    vibCountWindow = 0;
+
+    if (WiFi.status() == WL_CONNECTED) {
+      HTTPClient http;
+      String url = "http://api.thingspeak.com/update?api_key=";
+      url += THINGSPEAK_WRITE_API_KEY;
+      url += "&field1=" + String(curT);
+      url += "&field2=" + String(curH);
+      url += "&field3=" + String(vibToSend);
+      url += "&field4=" + String(pirState);
+
+      http.begin(url);
+      int code = http.GET();
+      if (code > 0) {
+        String payload = http.getString();
+        Serial.printf("ThingSpeak code=%d, entry=%s (T=%d, U=%d, VIB=%d, PIR=%d)\n",
+                      code, payload.c_str(), curT, curH, vibToSend, pirState);
+      } else {
+        Serial.printf("Falha HTTP: %s\n", http.errorToString(code).c_str());
+      }
+      http.end();
+    } else {
+      Serial.println("Wi-Fi desconectado; tentando reconectar...");
+      WiFi.reconnect();
+    }
+  }
+}
