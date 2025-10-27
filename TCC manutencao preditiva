@@ -2,42 +2,76 @@
 #include <HTTPClient.h>
 #include <DHT11.h>
 
-// -------- WIFI --------
-const char* ssid     = "IphoneGustavo";
-const char* password = "gugu1013";
+/* -------- WIFI -------- */
+const char* ssid     = "QUINTANA";
+const char* password = "M@rioQuintana#131";
 
-// -------- THINGSPEAK --------
+/* -------- THINGSPEAK --------
+   field1 = Temperatura (°C)
+   field2 = Umidade (%)
+   field3 = Vibração (cont/5s)
+   field4 = Ruído (cont/5s)
+   field5 = MQ-2 (ADC)
+*/
 const char* THINGSPEAK_WRITE_API_KEY = "SGY53I2UDQI0LHGS";
 
-// -------- SENSORES / PINOS --------
-#define PIN_DHT   4           // DHT11 (DATA)
-#define PIN_VIB   27          // SW-420 (DO)
-#define PIN_PIR   26          // HC-SR505 (DO)
+/* -------- SENSORES / PINOS -------- */
+#define PIN_DHT   4    // DHT11 (DATA) - OK
+#define PIN_VIB   27   // SW-420 (DO)  - digital
+#define PIN_SND   26   // LM393 SOM (DO) - digital
+#define PIN_MQ2   25   // MQ-2 (AO) - *** ADC2 (veja aviso no topo) ***
 
 DHT11 dht11(PIN_DHT);
 
-// -------- INTERVALOS --------
+/* -------- INTERVALOS -------- */
 const unsigned long READ_EVERY_MS = 2000;   // lê T/H a cada 2 s
-const unsigned long POST_EVERY_MS = 15000;  // envia a cada 15 s (mínimo do plano grátis)
+const unsigned long POST_EVERY_MS = 15000;  // envia a cada 15 s
 
-// -------- JANELA DE VIBRAÇÃO --------
-// contamos impactos por janela de 5 s e enviamos o total no próximo POST
-const unsigned long VIB_WINDOW_MS = 5000;
+/* -------- JANELA DE CONTAGEM (5 s) -------- */
+const unsigned long WINDOW_MS = 5000;
 
-// -------- VARIÁVEIS --------
+/* -------- VARIÁVEIS -------- */
 unsigned long t_lastRead = 0;
 unsigned long t_lastPost = 0;
-unsigned long t_vibStart = 0;
+unsigned long t_winStart = 0;
 
 volatile int vibCountWindow = 0;   // contagem de vibrações na janela
+volatile int sndCountWindow = 0;   // contagem de ruído (LM393) na janela
+
 int curT = 0, curH = 0;            // últimas leituras válidas de T/H
+uint16_t curMQ2 = 0;               // última leitura do MQ-2
+
+/* ------- Helpers MQ-2 ------- */
+uint16_t readMQ2()
+{
+  // média simples de 16 amostras (suaviza ruído)
+  uint32_t acc = 0;
+  for (int i = 0; i < 16; i++) {
+    acc += analogRead(PIN_MQ2);
+    delay(2);
+  }
+  uint16_t val = acc / 16;
+
+  // ADC2 travado pelo WiFi? (valor "colado" 4095 com variação mínima)
+  static uint16_t last = 0xFFFF;
+  if (val == 4095 && last == 4095) {
+    static bool avisado = false;
+    if (!avisado) {
+      Serial.println(F("AVISO: MQ-2 em GPIO25 (ADC2) pode falhar com WiFi ligado. "
+                       "Se a leitura ficar 4095, mude para ADC1 (GPIO34/35/32/33/36/39)."));
+      avisado = true;
+    }
+  }
+  last = val;
+  return val;
+}
 
 void setup() {
   Serial.begin(115200);
   delay(1500);
 
-  pinMode(PIN_VIB, INPUT);    // módulo tem comparador; leitura digital é estável
-  pinMode(PIN_PIR, INPUT);
+  pinMode(PIN_VIB, INPUT);
+  pinMode(PIN_SND, INPUT);
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(ssid, password);
@@ -50,67 +84,73 @@ void setup() {
   delay(2000);
   int t, h; dht11.readTemperatureHumidity(t, h);
 
-  // inicia janela de vibração
-  t_vibStart = millis();
+  // inicia janela de contagem
+  t_winStart = millis();
 }
 
 void loop() {
   unsigned long now = millis();
 
-  // ---------- VIBRAÇÃO (contagem de bordas) ----------
-  // o SW-420 digital fica em HIGH quando vibra. Vamos detectar pulsos.
+  /* ---------- VIBRAÇÃO (contagem por borda) ---------- */
   static int lastVib = LOW;
   int v = digitalRead(PIN_VIB);
-  if (v == HIGH && lastVib == LOW) {
-    vibCountWindow++;                 // borda de subida = 1 impacto
-  }
+  if (v == HIGH && lastVib == LOW) vibCountWindow++;
   lastVib = v;
 
-  // reinicia janela de 5 s continuamente (apenas para depuração/print)
-  if (now - t_vibStart >= VIB_WINDOW_MS) {
-    // só reinicia, o envio ocorre no bloco de POST
-    t_vibStart = now;
+  /* ---------- RUÍDO LM393 (contagem por borda) ---------- */
+  static int lastSnd = LOW;
+  int s = digitalRead(PIN_SND);
+  if (s == HIGH && lastSnd == LOW) sndCountWindow++;
+  lastSnd = s;
+
+  /* ---------- Reinicia janela de 5 s (somente marca tempo) ---------- */
+  if (now - t_winStart >= WINDOW_MS) {
+    t_winStart = now;
   }
 
-  // ---------- PIR (movimento 0/1) ----------
-  int pirState = digitalRead(PIN_PIR);  // 1 = movimento, 0 = sem movimento
-
-  // ---------- DHT11 (a cada 2s) ----------
+  /* ---------- DHT11 a cada 2 s ---------- */
   if (now - t_lastRead >= READ_EVERY_MS) {
     t_lastRead = now;
     int t = 0, h = 0;
     int rc = dht11.readTemperatureHumidity(t, h);
     if (rc == 0) {
       curT = t; curH = h;
-      Serial.printf("T=%d C  U=%d %%  | vib(5s)=%d  pir=%d\n", curT, curH, vibCountWindow, pirState);
+      // MQ-2 junto com T/H para mostrar algo “ao vivo” no Serial
+      curMQ2 = readMQ2();
+
+      Serial.printf("T=%d C  U=%d %%  | vib(5s)=%d  snd(5s)=%d  mq2=%u\n",
+                    curT, curH, vibCountWindow, sndCountWindow, curMQ2);
     } else {
       Serial.printf("ERRO DHT11: %d\n", rc);
     }
   }
 
-  // ---------- ENVIO THINGSPEAK (a cada 15 s) ----------
+  /* ---------- ENVIO THINGSPEAK a cada 15 s ---------- */
   if (now - t_lastPost >= POST_EVERY_MS) {
     t_lastPost = now;
 
-    // captura e zera a janela de vibração para este envio
-    int vibToSend = vibCountWindow;
-    vibCountWindow = 0;
+    // captura e zera as janelas de contagem
+    int vibToSend = vibCountWindow; vibCountWindow = 0;
+    int sndToSend = sndCountWindow; sndCountWindow = 0;
+
+    // MQ-2 no momento do envio (média rápida)
+    curMQ2 = readMQ2();
 
     if (WiFi.status() == WL_CONNECTED) {
       HTTPClient http;
-      String url = "http://api.thingspeak.com/update?api_key=";
-      url += THINGSPEAK_WRITE_API_KEY;
-      url += "&field1=" + String(curT);
-      url += "&field2=" + String(curH);
-      url += "&field3=" + String(vibToSend);
-      url += "&field4=" + String(pirState);
+      String url = String("http://api.thingspeak.com/update?api_key=") + THINGSPEAK_WRITE_API_KEY +
+                   "&field1=" + String(curT) +
+                   "&field2=" + String(curH) +
+                   "&field3=" + String(vibToSend) +
+                   "&field4=" + String(sndToSend) +
+                   "&field5=" + String(curMQ2);
 
       http.begin(url);
       int code = http.GET();
       if (code > 0) {
         String payload = http.getString();
-        Serial.printf("ThingSpeak code=%d, entry=%s (T=%d, U=%d, VIB=%d, PIR=%d)\n",
-                      code, payload.c_str(), curT, curH, vibToSend, pirState);
+        Serial.printf("ThingSpeak code=%d, entry=%s (T=%d, U=%d, VIB=%d, SND=%d, MQ2=%u)\n",
+                      code, payload.c_str(), curT, curH, vibToSend, sndToSend, curMQ2);
       } else {
         Serial.printf("Falha HTTP: %s\n", http.errorToString(code).c_str());
       }
